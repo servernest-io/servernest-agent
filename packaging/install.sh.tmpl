@@ -1,0 +1,620 @@
+#!/bin/sh
+# ServerNest agent installer.
+#
+#   curl -fsSL @@API_URL@@/install.sh | sudo sh
+#
+# With an option, put it after "sh -s --", for example:
+#   curl -fsSL @@API_URL@@/install.sh | sudo sh -s -- --reinstall
+# Or download it and run the file:
+#   curl -fsSL -o install.sh @@API_URL@@/install.sh && sudo bash install.sh --reinstall
+#
+# What it does:
+#   1. Checks this server (OS, CPU type, memory, disk, network).
+#   2. Downloads the agent and checks its ServerNest signature and SHA-256 checksum.
+#   3. Creates an unprivileged "servernest-agent" user and a private key that
+#      never leaves this server.
+#   4. Exchanges your one-time install code for this server's certificate.
+#   5. Starts the agent (systemd). It only makes outbound connections.
+#
+# The install code is asked for interactively (input hidden) or read from a
+# file with --token-file. It is never passed as an argument, logged or stored.
+#
+# To check this script itself before running it: download it and install.sh.sig
+# from the same place, and check the signature with the ServerNest release key:
+#   gpgv --keyring ./servernest-release-key.gpg install.sh.sig install.sh
+# Release key fingerprint: @@RELEASE_KEY_FPR@@
+#
+# Options:
+#   --check            Only run the checks, change nothing
+#   --token-file FILE  Read the install code from FILE (for automation)
+#   --name NAME        Server name, for fleet install codes (default: hostname)
+#   --reinstall        Remove an existing agent first, then install
+#   --uninstall        Remove the agent from this server
+#   --yes              Do not ask for confirmation (with --uninstall)
+#   --help             Show this help
+set -eu
+umask 077
+
+API_URL='@@API_URL@@'
+GATEWAY_URL='@@GATEWAY_URL@@'
+# Database dumps (servernest.io#265) travel through this host only (not behind Cloudflare).
+TRANSFER_URL='@@TRANSFER_URL@@'
+AGENT_VERSION='@@AGENT_VERSION@@'
+AGENT_URL='@@API_URL@@/downloads/servernest-agent-@@AGENT_VERSION@@-linux-amd64'
+AGENT_SHA256='@@AGENT_SHA256@@'
+# The ServerNest release public key (OpenPGP Ed25519, base64). Downloads must be signed by it.
+# Empty only in unsigned lab test builds.
+RELEASE_KEY='@@RELEASE_KEY@@'
+# Package repository (#147, docs/agent-packages.md). When set, the agent comes from ServerNest's signed apt/rpm
+# repository instead of the direct download above, so later updates and rollbacks use the system's package manager.
+# The repository key is pinned here (base64: binary keyring for apt, armored for rpm) and trusted only for it.
+REPO_URL='@@REPO_URL@@'
+REPO_CHANNEL='@@REPO_CHANNEL@@'
+REPO_KEY_GPG='@@REPO_KEY_GPG@@'
+REPO_KEY_ASC='@@REPO_KEY_ASC@@'
+
+AGENT_USER=servernest-agent
+BIN=/usr/local/bin/servernest-agent
+CONF_DIR=/etc/servernest
+CONF=$CONF_DIR/agent.json
+STATE_DIR=/var/lib/servernest-agent
+UNIT=/etc/systemd/system/servernest-agent.service
+HELPER_UNIT=/etc/systemd/system/servernest-helper.service
+APT_KEY=/usr/share/keyrings/servernest-archive-keyring.gpg
+APT_SOURCES=/etc/apt/sources.list.d/servernest.sources
+RPM_KEY=/etc/pki/rpm-gpg/RPM-GPG-KEY-servernest
+DNF_REPO=/etc/yum.repos.d/servernest.repo
+ZYPP_REPO=/etc/zypp/repos.d/servernest.repo
+LOG_DIR=/var/log/servernest
+LOG=$LOG_DIR/install.log
+
+MIN_MEM_MB=512
+REC_MEM_MB=1024
+MIN_DISK_MB=2048
+
+# ---------- output helpers ----------
+if [ -t 1 ]; then
+	RED=$(printf '\033[31m'); GREEN=$(printf '\033[32m'); YELLOW=$(printf '\033[33m'); BOLD=$(printf '\033[1m'); RESET=$(printf '\033[0m')
+else
+	RED=''; GREEN=''; YELLOW=''; BOLD=''; RESET=''
+fi
+
+log() {
+	if [ -w "$LOG_DIR" ] 2>/dev/null; then printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; fi
+}
+say() { printf '%s\n' "$*"; log "$*"; }
+# pkg_locked: the last package command failed because another program (the system's own
+# updates, or someone else) was installing packages at the same moment.
+pkg_locked() {
+	tail -n 20 "$LOG" 2>/dev/null | grep -Eq 'Could not get lock|Unable to acquire the dpkg|System management is locked|Waiting for process with pid'
+}
+LOCKED_MSG="Another program is installing updates on this server right now. Wait a few minutes, then run the same command again."
+ok() { printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$*"; log "ok: $*"; }
+warn() { printf '  %s!%s %s\n' "$YELLOW" "$RESET" "$*"; log "warn: $*"; }
+fail() {
+	printf '\n%s✗ %s%s\n' "$RED" "$*" "$RESET" >&2
+	log "fail: $*"
+	[ -f "$LOG" ] && printf '  Details: %s\n' "$LOG" >&2
+	exit 1
+}
+
+# The comment at the top of this file. When the script is piped into sh, $0 is not this file, so print the short version.
+usage() {
+	if [ -f "$0" ] && head -n 2 "$0" 2>/dev/null | grep -q 'ServerNest agent installer'; then
+		awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
+	else
+		printf '%s\n' "ServerNest agent installer. Options: --check, --token-file FILE, --name NAME, --reinstall, --uninstall, --yes, --help." \
+			"With curl, put options after \"sh -s --\", for example:" "  curl -fsSL $API_URL/install.sh | sudo sh -s -- --reinstall" \
+			"Or download it and run the file:" "  curl -fsSL -o install.sh $API_URL/install.sh && sudo bash install.sh --reinstall"
+	fi
+}
+
+# ---------- arguments ----------
+MODE=install
+TOKEN_FILE=''
+NAME=''
+YES=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--check) MODE=check ;;
+		--uninstall) MODE=uninstall ;;
+		--reinstall) MODE=reinstall ;;
+		--yes|-y) YES=1 ;;
+		--token-file) [ $# -ge 2 ] || fail "--token-file needs a file name."; TOKEN_FILE=$2; shift ;;
+		--token-file=*) TOKEN_FILE=${1#*=} ;;
+		--name) [ $# -ge 2 ] || fail "--name needs a server name."; NAME=$2; shift ;;
+		--name=*) NAME=${1#*=} ;;
+		--help|-h) usage; exit 0 ;;
+		--token|--token=*) fail "For safety the install code cannot be passed as an argument. Use the prompt or --token-file." ;;
+		*) fail "Unknown option: $1 (see --help)" ;;
+	esac
+	shift
+done
+
+if [ -n "$NAME" ]; then
+	case "$NAME" in
+		-*|*-|*[!a-z0-9-]*) fail "--name: use lowercase letters, numbers and dashes, at most 63 (for example web-1)." ;;
+	esac
+	[ ${#NAME} -le 63 ] || fail "--name: use at most 63 characters."
+fi
+
+# A saved copy of this file can be old and point to an address that no longer works (seen twice on
+# 2026-11-14: copies still sent agents to a shut-down lab). When run from a file, compare it with the
+# published one and stop early with the fresh-download command. Piped from curl it is always fresh.
+# If the checksum can't be fetched, the later checks still say what is wrong.
+if [ -f "$0" ] && head -n 2 "$0" 2>/dev/null | grep -q 'ServerNest agent installer'; then
+	WANT=$(curl -fsS --max-time 10 "$API_URL/install.sh.sha256" 2>/dev/null | awk 'NR == 1 {print $1}') || WANT=''
+	HAVE=$(sha256sum "$0" 2>/dev/null | awk '{print $1}') || HAVE=''
+	if [ -n "$WANT" ] && [ -n "$HAVE" ] && [ "$WANT" != "$HAVE" ]; then
+		fail "This install.sh is an old copy; the current installer is different. Download a fresh one and run it:
+  curl -fsSL -o install.sh $API_URL/install.sh
+  sudo bash install.sh$( [ "$MODE" = install ] || printf ' --%s' "$MODE" )"
+	fi
+fi
+
+[ "$(id -u)" -eq 0 ] || fail "Please run the installer as root, for example: curl -fsSL $API_URL/install.sh | sudo sh"
+
+mkdir -p "$LOG_DIR" && chmod 700 "$LOG_DIR"
+log "==== ServerNest installer ($MODE), agent $AGENT_VERSION"
+
+# ---------- uninstall ----------
+# The package could not be removed. Nothing is deleted yet (key, certificate and settings are
+# still there), so start the agent again: the server stays connected, and the person can retry.
+remove_failed() {
+	systemctl enable --now servernest-helper servernest-agent >/dev/null 2>&1 || true
+	if pkg_locked; then
+		fail "$LOCKED_MSG The agent is running again; nothing was changed."
+	fi
+	fail "Could not remove the servernest-agent package. The agent is running again; nothing was changed. Details: $LOG"
+}
+
+uninstall() {
+	if [ "$YES" -ne 1 ] && [ -r /dev/tty ]; then
+		printf 'Remove the ServerNest agent from this server? [y/N] ' >/dev/tty
+		read -r answer </dev/tty || answer=''
+		case "$answer" in y|Y|yes|YES) ;; *) say "Nothing changed."; exit 0 ;; esac
+	fi
+	systemctl disable --now servernest-agent servernest-helper >/dev/null 2>&1 || true
+	# Put back the update, SSH and firewall settings ServerNest changed, while the agent's program is
+	# still here (servernest.io#570). Not on a reinstall: the new agent keeps managing them.
+	if [ "$MODE" != reinstall ]; then
+		for agent in /usr/bin/servernest-agent "$BIN"; do
+			[ -x "$agent" ] || continue
+			if "$agent" restore-settings >>"$LOG" 2>&1; then
+				ok "Update, SSH and firewall settings are back as they were before ServerNest."
+			else
+				warn "Some settings could not be put back. Details: $LOG"
+			fi
+			break
+		done
+	fi
+	# Installed from our repository: remove the packages, the repository and its key.
+	if dpkg-query -W -f='${Status}' servernest-agent 2>/dev/null | grep -q 'install ok installed'; then
+		DEBIAN_FRONTEND=noninteractive apt-get remove -y servernest-agent servernest-archive-keyring >>"$LOG" 2>&1 || remove_failed
+	elif command -v rpm >/dev/null 2>&1 && rpm -q servernest-agent >/dev/null 2>&1; then
+		if command -v dnf >/dev/null 2>&1; then
+			dnf -y remove servernest-agent servernest-archive-keyring >>"$LOG" 2>&1 || remove_failed
+		else
+			zypper -n remove servernest-agent servernest-archive-keyring >>"$LOG" 2>&1 || remove_failed
+		fi
+	fi
+	rm -f "$APT_SOURCES" "$APT_KEY" "$DNF_REPO" "$ZYPP_REPO" "$RPM_KEY"
+	if command -v rpm >/dev/null 2>&1; then
+		rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\t%{SUMMARY}\n' 2>/dev/null | awk -F '\t' '/ServerNest/ {print $1}' |
+			while read -r k; do rpm -e "$k" >>"$LOG" 2>&1 || true; done
+	fi
+	rm -f "$UNIT" "$HELPER_UNIT" "$BIN"
+	systemctl daemon-reload >/dev/null 2>&1 || true
+	rm -rf "$CONF_DIR" "$STATE_DIR"
+	# /var/lib/servernest-helper stays: apps keep running, and their records (plus the replay
+	# journal) let a reinstall manage them again. Remove apps in the dashboard first.
+	if id "$AGENT_USER" >/dev/null 2>&1; then userdel "$AGENT_USER" >/dev/null 2>&1 || true; fi
+	ok "Agent removed (key and certificate deleted). Apps on this server keep running."
+	[ "$MODE" = reinstall ] || say "Remember to remove this server in the dashboard too: $API_URL"
+}
+
+if [ "$MODE" = uninstall ]; then uninstall; exit 0; fi
+
+# >>> os lifecycle (servernest.io#226, #279)
+# When each system stops getting free security updates. A copy of apps/api/config/os_lifecycle.json,
+# the one table the dashboard and the agent's diagnose also use; scripts/installer-test.sh checks that
+# this copy matches it and gives the same status. Fields: end of the vendor's regular security updates,
+# end of Debian LTS (- for none). Sources: https://www.debian.org/releases/,
+# https://ubuntu.com/about/release-cycle and https://endoflife.date/ (see config/servernest.php).
+os_dates() {
+	case "$1" in
+		debian:11) echo '2024-08-14 2026-08-31' ;;
+		debian:12) echo '2026-07-11 2028-06-30' ;;
+		debian:13) echo '2028-08-09 2030-06-30' ;;
+		ubuntu:18.04) echo '2023-05-31 -' ;;
+		ubuntu:20.04) echo '2025-05-31 -' ;;
+		ubuntu:22.04) echo '2027-05-31 -' ;;
+		ubuntu:24.04) echo '2029-05-31 -' ;;
+		ubuntu:26.04) echo '2031-05-31 -' ;;
+		rhel:7) echo '2024-06-30 -' ;;
+		rhel:8) echo '2029-05-31 -' ;;
+		rhel:9) echo '2032-05-31 -' ;;
+		rhel:10) echo '2035-05-31 -' ;;
+		rocky:8) echo '2029-05-31 -' ;;
+		rocky:9) echo '2032-05-31 -' ;;
+		rocky:10) echo '2035-05-31 -' ;;
+		almalinux:8) echo '2029-05-31 -' ;;
+		almalinux:9) echo '2032-05-31 -' ;;
+		almalinux:10) echo '2035-05-31 -' ;;
+		centos:9) echo '2027-05-31 -' ;;
+		centos:10) echo '2030-05-31 -' ;;
+		fedora:40) echo '2025-05-13 -' ;;
+		fedora:41) echo '2025-12-15 -' ;;
+		fedora:42) echo '2026-05-27 -' ;;
+		fedora:43) echo '2026-12-01 -' ;;
+		opensuse-leap:15.5) echo '2024-12-31 -' ;;
+		opensuse-leap:15.6) echo '2026-04-30 -' ;;
+		opensuse-leap:16.0) echo '2027-10-31 -' ;;
+		*) return 1 ;;
+	esac
+}
+OS_WARN_DAYS=180
+# os_life ID VERSION TODAY -> "STATUS SECURITY LTS"; STATUS is ok, ending, lts, ended or unknown, as on
+# the dashboard. The full version is looked up first, then the major (rocky 9.6 -> rocky:9).
+os_life() {
+	_osl=$(os_dates "$1:$2") || _osl=$(os_dates "$1:${2%%.*}") || { echo "unknown - -"; return 0; }
+	# shellcheck disable=SC2086 # two words on purpose
+	set -- "$3" $_osl
+	# A date this system's date command can't read: say nothing rather than stop the install.
+	if ! _osl_t=$(date -u -d "$1" +%s 2>/dev/null) || ! _osl_s=$(date -u -d "$2" +%s 2>/dev/null); then
+		echo "unknown - -"
+		return 0
+	fi
+	if [ "$_osl_s" -ge "$_osl_t" ]; then
+		if [ $(( (_osl_s - _osl_t) / 86400 )) -le "$OS_WARN_DAYS" ]; then echo "ending $2 $3"; else echo "ok $2 $3"; fi
+	elif [ "$3" != - ] && [ "$(date -u -d "$3" +%s 2>/dev/null || echo 0)" -ge "$_osl_t" ]; then
+		echo "lts $2 $3"
+	else
+		echo "ended $2 $3"
+	fi
+}
+# os_life_note ID VERSION NAME TODAY: one warning in plain words when updates end soon or have ended.
+os_life_note() {
+	# shellcheck disable=SC2046 # three words on purpose
+	set -- "$1" "$3" $(os_life "$1" "$2" "$4")
+	case "$3" in
+		ending) warn "Security updates for $2 end on $4. Plan to move to a newer version before then." ;;
+		lts) warn "Regular security updates for $2 ended on $4. Debian LTS still sends fixes for most packages until $5. Plan to move to a newer version before then." ;;
+		ended)
+			if [ "$5" != - ]; then set -- "$1" "$2" "$3" "$5"; fi
+			if [ "$1" = ubuntu ]; then
+				warn "$2 no longer gets free security updates: they ended on $4. Ubuntu Pro can extend them. Please move to a newer version soon."
+			else
+				warn "$2 no longer gets free security updates: they ended on $4. Please move to a newer version soon."
+			fi ;;
+	esac
+}
+# <<< os lifecycle
+
+# ---------- checks ----------
+say "${BOLD}Checking this server${RESET}"
+
+[ -r /etc/os-release ] || fail "Cannot read /etc/os-release. ServerNest supports Ubuntu 24.04 LTS, Ubuntu 26.04 LTS and Debian 13, and some other systems in preview."
+# shellcheck disable=SC1091
+OS_ID=$(. /etc/os-release && printf '%s' "${ID:-}")
+# shellcheck disable=SC1091
+OS_VER=$(. /etc/os-release && printf '%s' "${VERSION_ID:-}")
+# shellcheck disable=SC1091
+OS_NAME=$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-$ID}")
+case "$OS_ID:$OS_VER" in
+	ubuntu:24.04|ubuntu:26.04|debian:13) ok "Operating system: $OS_NAME" ;;
+	debian:12|ubuntu:22.04|\
+	rocky:9|rocky:9.*|rocky:10|rocky:10.*|\
+	almalinux:9|almalinux:9.*|almalinux:10|almalinux:10.*|\
+	rhel:9|rhel:9.*|rhel:10|rhel:10.*|\
+	centos:9|centos:10|fedora:43|\
+	opensuse-tumbleweed:*|arch:*|gentoo:*)
+		ok "Operating system: $OS_NAME"
+		warn "$OS_NAME is in preview: we are still testing it, so some features may not work yet. The server page in the dashboard lists what works." ;;
+	opensuse-leap:16|opensuse-leap:16.*)
+		ok "Operating system: $OS_NAME"
+		warn "$OS_NAME is in preview: most features work. Not available yet: Memcached, Varnish and changing the web server. The server page in the dashboard lists what works." ;;
+	debian:11|debian:11.*|ubuntu:20.04)
+		ok "Operating system: $OS_NAME"
+		warn "$OS_NAME is in preview, with only the PHP version that comes with the system and no databases from ServerNest."
+		if [ "$OS_ID" = debian ]; then
+			warn "Debian is moving Debian 11 to archive.debian.org, so installing software from deb.debian.org can fail. If it does, point your package sources (/etc/apt/sources.list) at archive.debian.org. ServerNest does not change them for you."
+		fi ;;
+	rocky:8|rocky:8.*|almalinux:8|almalinux:8.*|rhel:8|rhel:8.*)
+		fail "$OS_NAME can't check the signatures on ServerNest's packages yet (its package tools are too old for our signing key), so ServerNest will not install on it. Please use version 9 or newer." ;;
+	centos:7|centos:8|rhel:7|rhel:7.*|rocky:7|rocky:7.*|almalinux:7|almalinux:7.*|debian:10|debian:10.*|ubuntu:18.04)
+		fail "This server runs $OS_NAME, which reached end of life long ago and no longer gets security fixes, so ServerNest will not install on it. Please use a current version: Ubuntu 24.04 or 26.04 LTS or Debian 13 (fully supported), or in preview Debian 11 or 12, Ubuntu 20.04 or 22.04, Rocky/AlmaLinux/Red Hat 9 or 10, or CentOS Stream 9 or 10." ;;
+	*) fail "This server runs $OS_NAME. ServerNest supports Ubuntu 24.04 LTS, Ubuntu 26.04 LTS and Debian 13. In preview: Debian 11 and 12, Ubuntu 20.04 and 22.04, Rocky Linux, AlmaLinux and Red Hat Enterprise Linux 9 and 10, CentOS Stream 9 and 10, Fedora 43, openSUSE Leap 16, openSUSE Tumbleweed, Arch Linux, and Gentoo." ;;
+esac
+# Security update dates from the shared table: the same words as the dashboard's banner (#279).
+os_life_note "$OS_ID" "$OS_VER" "$OS_NAME" "$(date -u +%F)"
+
+command -v runuser >/dev/null 2>&1 || fail "This server is missing the runuser command. Install the util-linux package and try again."
+
+ARCH=$(uname -m)
+[ "$ARCH" = x86_64 ] || fail "This server's CPU type is $ARCH. ServerNest supports 64-bit x86 (x86_64) for now; ARM64 is planned."
+ok "CPU type: $ARCH"
+
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+	ok "systemd is running"
+else
+	fail "systemd is not running. The agent needs systemd (containers without systemd are not supported)."
+fi
+
+MEM_MB=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo)
+if [ "$MEM_MB" -lt "$MIN_MEM_MB" ]; then
+	fail "This server has ${MEM_MB} MB of memory. At least ${MIN_MEM_MB} MB is needed (1 GB or more recommended)."
+elif [ "$MEM_MB" -lt "$REC_MEM_MB" ]; then
+	warn "Memory: ${MEM_MB} MB (works, but 1 GB or more is recommended for websites)"
+else
+	ok "Memory: ${MEM_MB} MB"
+fi
+
+DISK_MB=$(df -Pm / | awk 'NR==2 {print $4}')
+[ "$DISK_MB" -ge "$MIN_DISK_MB" ] || fail "Only ${DISK_MB} MB free on /. At least ${MIN_DISK_MB} MB is needed."
+ok "Free disk space: ${DISK_MB} MB"
+
+for tool in curl sha256sum awk base64; do
+	command -v "$tool" >/dev/null 2>&1 || fail "The '$tool' command is missing. Install it and try again."
+done
+PKG_MGR=''
+if [ -n "$REPO_URL" ]; then
+	if command -v apt-get >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1; then PKG_MGR=apt
+	elif command -v dnf >/dev/null 2>&1; then PKG_MGR=dnf
+	elif command -v zypper >/dev/null 2>&1; then PKG_MGR=zypper
+	elif [ "$OS_ID" = arch ] || [ "$OS_ID" = gentoo ]; then
+		# No pacman/portage package repository yet (#638); fall back to the signed release binary.
+		REPO_URL=''
+	else fail "No supported package manager found (apt, dnf or zypper)."
+	fi
+fi
+if [ -z "$REPO_URL" ] && [ -n "$RELEASE_KEY" ] && ! command -v gpgv >/dev/null 2>&1 && ! command -v sqv >/dev/null 2>&1; then
+	fail "The 'gpgv' command is missing. It checks the agent's signature. Install it (Debian/Ubuntu: apt-get install gpgv; other systems: the gnupg2 package) and try again."
+fi
+
+for panel in /usr/local/cpanel /usr/local/psa /etc/serverpilot /usr/local/directadmin /usr/local/hestia; do
+	if [ -e "$panel" ]; then warn "Another control panel was found ($panel). Running two panels on one server can cause conflicts."; fi
+done
+
+if curl -fsS --max-time 10 -o /dev/null "$API_URL/health/live" 2>>"$LOG"; then
+	ok "Can reach ServerNest ($API_URL)"
+else
+	fail "Cannot reach $API_URL over HTTPS. Check the server's internet access, DNS and firewall (outbound port 443)."
+fi
+
+GW_HOSTPORT=$(printf '%s' "$GATEWAY_URL" | sed -E 's#^wss://([^/]+).*#\1#')
+case "$GW_HOSTPORT" in *:*) ;; *) GW_HOSTPORT="$GW_HOSTPORT:443" ;; esac
+# A TLS error is expected here (no client certificate yet); only "could not connect" (7) or a timeout (28) is a problem.
+rc=0; curl -s --max-time 8 -o /dev/null "https://$GW_HOSTPORT/" 2>/dev/null || rc=$?
+if [ "$rc" -eq 7 ] || [ "$rc" -eq 28 ]; then
+	fail "Cannot open an outbound connection to $GW_HOSTPORT. Allow outbound traffic to that port in your firewall."
+fi
+ok "Can reach the agent gateway ($GW_HOSTPORT)"
+
+INSTALLED=0
+if [ -e "$CONF" ] || [ -e "$STATE_DIR/agent.crt" ] || [ -e "$BIN" ]; then INSTALLED=1; fi
+
+if [ "$MODE" = check ]; then
+	if [ "$INSTALLED" -eq 1 ]; then warn "The agent is already installed on this server."; fi
+	say ""
+	say "${GREEN}All checks passed.${RESET} Nothing was changed."
+	exit 0
+fi
+
+if [ "$INSTALLED" -eq 1 ]; then
+	if [ "$MODE" = reinstall ]; then
+		YES=1 uninstall
+	else
+		fail "The ServerNest agent is already installed here. To connect it again (you need a new install code from the dashboard), run:
+  curl -fsSL $API_URL/install.sh | sudo sh -s -- --reinstall
+Or download a fresh copy and run the file (an old saved copy may point to an old address):
+  curl -fsSL -o install.sh $API_URL/install.sh
+  sudo bash install.sh --reinstall"
+	fi
+fi
+
+# ---------- install code ----------
+TOKEN=''
+if [ -n "$TOKEN_FILE" ]; then
+	[ -r "$TOKEN_FILE" ] || fail "Cannot read $TOKEN_FILE."
+	TOKEN=$(head -n 1 "$TOKEN_FILE" | tr -d ' \r\n\t')
+elif [ -r /dev/tty ]; then
+	say ""
+	say "Paste the ${BOLD}install code${RESET} shown in the dashboard (it starts with snet_; input is hidden)."
+	printf 'Install code: ' >/dev/tty
+	stty -echo </dev/tty 2>/dev/null || true
+	read -r TOKEN </dev/tty || TOKEN=''
+	stty echo </dev/tty 2>/dev/null || true
+	printf '\n' >/dev/tty
+	TOKEN=$(printf '%s' "$TOKEN" | tr -d ' \r\n\t')
+else
+	fail "No terminal to ask for the install code. Use --token-file FILE."
+fi
+case "$TOKEN" in
+	snet_?????????????????????*) ;;
+	*) fail "That does not look like an install code. Copy it again from the dashboard (it starts with snet_)." ;;
+esac
+
+# ---------- signature check ----------
+# verify_signature FILE SIG DIR: is SIG a valid signature of FILE by the pinned release key?
+# Uses gpgv (or sqv on systems without it), which the package manager already relies on.
+verify_signature() {
+	printf '%s' "$RELEASE_KEY" | base64 -d >"$3/release-key.gpg" 2>/dev/null || return 1
+	[ -d "$3/gnupg" ] || mkdir -m 0700 "$3/gnupg"
+	if command -v gpgv >/dev/null 2>&1; then
+		gpgv --homedir "$3/gnupg" --keyring "$3/release-key.gpg" "$2" "$1" >>"$LOG" 2>&1
+	elif command -v sqv >/dev/null 2>&1; then
+		sqv --keyring "$3/release-key.gpg" "$2" "$1" >>"$LOG" 2>&1
+	else
+		return 1
+	fi
+}
+# ---------- end of signature check ----------
+
+# ---------- package repository (#147) ----------
+# Set up ServerNest's repository with the pinned key, trusted only for it. Our own commands check the repository
+# strictly (dnf: skip_if_unavailable=0 on the command line; apt: W:/E: lines count as failure), but the files
+# don't make the customer's own "dnf update" or "zypper install" fail when our repository is unreachable.
+repo_setup() {
+	case $PKG_MGR in
+	apt)
+		install -d -m 0755 /usr/share/keyrings
+		# Later the servernest-archive-keyring package owns this file (it can rotate the key).
+		if [ ! -s "$APT_KEY" ]; then
+			printf '%s' "$REPO_KEY_GPG" | base64 -d >"$TMP/key.gpg" && install -m 0644 "$TMP/key.gpg" "$APT_KEY" || return 1
+		fi
+		printf 'Types: deb\nURIs: %s/apt\nSuites: %s\nComponents: main\nSigned-By: %s\n' "$REPO_URL" "$REPO_CHANNEL" "$APT_KEY" >"$TMP/sources"
+		install -m 0644 "$TMP/sources" "$APT_SOURCES" ;;
+	dnf | zypper)
+		install -d -m 0755 /etc/pki/rpm-gpg
+		if [ ! -s "$RPM_KEY" ]; then
+			printf '%s' "$REPO_KEY_ASC" | base64 -d >"$TMP/key.asc" && install -m 0644 "$TMP/key.asc" "$RPM_KEY" || return 1
+		fi
+		rpm --import "$RPM_KEY" >>"$LOG" 2>&1 || return 1
+		if [ "$PKG_MGR" = dnf ]; then
+			printf '[servernest]\nname=ServerNest\nbaseurl=%s/rpm/%s\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=file://%s\nskip_if_unavailable=1\n' \
+				"$REPO_URL" "$REPO_CHANNEL" "$RPM_KEY" >"$TMP/repo"
+			install -m 0644 "$TMP/repo" "$DNF_REPO"
+		else
+			# autorefresh=0: zypper would otherwise fail the customer's own installs while we are unreachable.
+			printf '[servernest]\nname=ServerNest\nbaseurl=%s/rpm/%s\nenabled=1\nautorefresh=0\ngpgcheck=1\nrepo_gpgcheck=1\npkg_gpgcheck=1\ngpgkey=file://%s\n' \
+				"$REPO_URL" "$REPO_CHANNEL" "$RPM_KEY" >"$TMP/repo"
+			install -m 0644 "$TMP/repo" "$ZYPP_REPO"
+		fi ;;
+	esac
+}
+# Fetch only our repository's index. A bad signature or hash must fail here, not just warn.
+repo_refresh() {
+	case $PKG_MGR in
+	apt)
+		apt-get update -o Dir::Etc::sourcelist="$APT_SOURCES" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 >"$TMP/update.log" 2>&1
+		r=$?; cat "$TMP/update.log" >>"$LOG"
+		[ "$r" -eq 0 ] && ! grep -Eq '^(W|E|Err):' "$TMP/update.log" ;;
+	dnf) dnf -y --disablerepo='*' --enablerepo=servernest --setopt=servernest.skip_if_unavailable=0 makecache >>"$LOG" 2>&1 ;;
+	zypper) zypper -n refresh servernest >>"$LOG" 2>&1 ;;
+	esac
+}
+# Install exactly this agent version, plus the keyring package that owns the key from now on.
+repo_install() {
+	case $PKG_MGR in
+	apt) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold \
+		"servernest-agent=$AGENT_VERSION" servernest-archive-keyring >>"$LOG" 2>&1 ;;
+	dnf) dnf -y --disablerepo='*' --enablerepo=servernest --setopt=servernest.skip_if_unavailable=0 \
+		install "servernest-agent-$AGENT_VERSION" servernest-archive-keyring >>"$LOG" 2>&1 ;;
+	zypper) zypper -n --no-refresh install --repo servernest "servernest-agent=$AGENT_VERSION" servernest-archive-keyring >>"$LOG" 2>&1 ;;
+	esac
+}
+
+# ---------- download ----------
+say ""
+say "${BOLD}Installing the agent${RESET}"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT INT TERM
+if [ -n "$REPO_URL" ]; then
+	repo_setup || fail "Could not set up the ServerNest package repository. Details: $LOG"
+	repo_refresh || { pkg_locked && fail "$LOCKED_MSG"; fail "The ServerNest package repository could not be loaded, or its signature is not valid. Nothing was installed. Details: $LOG"; }
+	repo_install || { pkg_locked && fail "$LOCKED_MSG"; fail "Could not install servernest-agent $AGENT_VERSION from the ServerNest repository. Details: $LOG"; }
+	BIN=/usr/bin/servernest-agent
+	ok "Installed agent $AGENT_VERSION from the ServerNest repository (signature checked by $PKG_MGR)"
+else
+	curl -fsSL --retry 3 --max-time 120 -o "$TMP/servernest-agent" "$AGENT_URL" 2>>"$LOG" || fail "Download failed: $AGENT_URL"
+	if [ -n "$RELEASE_KEY" ]; then
+		curl -fsSL --retry 3 --max-time 30 -o "$TMP/servernest-agent.sig" "$AGENT_URL.sig" 2>>"$LOG" || fail "Download failed: $AGENT_URL.sig"
+		verify_signature "$TMP/servernest-agent" "$TMP/servernest-agent.sig" "$TMP" ||
+			fail "The downloaded agent is not signed by ServerNest (signature check failed). Nothing was installed. Please tell us at support@servernest.io."
+	fi
+	GOT=$(sha256sum "$TMP/servernest-agent" | awk '{print $1}')
+	[ "$GOT" = "$AGENT_SHA256" ] || fail "The downloaded agent does not match its checksum. Nothing was installed. Please try again later."
+	if [ -n "$RELEASE_KEY" ]; then
+		ok "Downloaded agent $AGENT_VERSION (signature and checksum verified)"
+	else
+		ok "Downloaded agent $AGENT_VERSION (checksum verified)"
+		warn "This is an unsigned test build: the agent's signature was not checked."
+	fi
+fi
+
+# ---------- user, files ----------
+if ! id "$AGENT_USER" >/dev/null 2>&1; then
+	useradd --system --no-create-home --home-dir "$STATE_DIR" --shell /usr/sbin/nologin "$AGENT_USER"
+fi
+[ -n "$REPO_URL" ] || install -m 0755 -o root -g root "$TMP/servernest-agent" "$BIN"
+install -d -m 0750 -o root -g "$AGENT_USER" "$CONF_DIR"
+install -d -m 0700 -o "$AGENT_USER" -g "$AGENT_USER" "$STATE_DIR"
+cat >"$TMP/agent.json" <<EOF
+{
+  "gateway_url": "$GATEWAY_URL",
+  "api_url": "$API_URL",
+  "transfer_url": "$TRANSFER_URL",
+  "state_dir": "$STATE_DIR",
+  "heartbeat_seconds": 30,
+  "log_level": "info"
+}
+EOF
+install -m 0640 -o root -g "$AGENT_USER" "$TMP/agent.json" "$CONF"
+"$BIN" config validate -config "$CONF" >>"$LOG" 2>&1 || fail "The agent configuration is not valid."
+ok "Created user $AGENT_USER and configuration"
+
+# ---------- identity + enrollment ----------
+runuser -u "$AGENT_USER" -- "$BIN" identity init -config "$CONF" >>"$LOG" 2>&1 || fail "Could not create the server's key."
+ok "Created this server's private key (it stays on this server)"
+set -- enroll -config "$CONF"
+[ -n "$NAME" ] && set -- "$@" -name "$NAME"
+case "$TOKEN" in snet_fleet_*) FLEET=1 ;; *) FLEET=0 ;; esac
+if ! OUT=$(printf '%s\n' "$TOKEN" | runuser -u "$AGENT_USER" -- "$BIN" "$@" 2>&1); then
+	TOKEN=''
+	log "enroll: $OUT"
+	fail "$(printf '%s' "$OUT" | sed 's/^enrollment failed: //')"
+fi
+TOKEN=''
+SERVER_ID=$(printf '%s' "$OUT" | sed -n 's/^Enrolled as \(srv_[a-z0-9]*\)\..*/\1/p')
+WAITING=0
+printf '%s\n' "$OUT" | grep -qx 'Waiting for approval.' && WAITING=1
+ok "Connected to your account as $SERVER_ID"
+
+# The helper keeps its own root-owned copies, so the agent user can't change them.
+install -m 0644 -o root -g root "$STATE_DIR/ops-signing.pub" "$CONF_DIR/ops-signing.pub" || fail "Could not save the action signing key."
+printf '%s\n' "$SERVER_ID" >"$TMP/server-id"
+install -m 0644 -o root -g root "$TMP/server-id" "$CONF_DIR/server-id"
+
+# ---------- service ----------
+# From the repository, the package brings the units (/usr/lib/systemd/system) and starts nothing until now.
+if [ -z "$REPO_URL" ]; then
+	cat >"$UNIT" <<'EOF'
+@@AGENT_UNIT@@
+EOF
+	cat >"$HELPER_UNIT" <<'EOF'
+@@HELPER_UNIT@@
+EOF
+	chmod 0644 "$UNIT" "$HELPER_UNIT"
+fi
+systemctl daemon-reload
+START=$(date '+%Y-%m-%d %H:%M:%S')
+systemctl enable --now servernest-helper >>"$LOG" 2>&1 || fail "Could not start the helper service."
+systemctl enable --now servernest-agent >>"$LOG" 2>&1 || fail "Could not start the agent service."
+
+i=0
+while [ $i -lt 30 ]; do
+	if journalctl -u servernest-agent --since "$START" --no-pager -o cat 2>/dev/null | grep -q '"connected to gateway"'; then
+		ok "Agent is running and connected"
+		say ""
+		say "${GREEN}${BOLD}Done!${RESET} This server now shows as online in your dashboard:"
+		say "  $API_URL/servers/$SERVER_ID"
+		if [ "$WAITING" -eq 1 ]; then
+			say "${YELLOW}It is waiting for approval:${RESET} no actions run on it until an owner or admin approves it on the Servers page."
+		fi
+		if [ -n "$TOKEN_FILE" ] && [ "$FLEET" -eq 1 ]; then
+			say "Delete $TOKEN_FILE now: this fleet code can still add servers until it expires or is revoked."
+		elif [ -n "$TOKEN_FILE" ]; then
+			say "You can delete $TOKEN_FILE now; the code cannot be used again."
+		fi
+		log "==== done ($SERVER_ID)"
+		exit 0
+	fi
+	i=$((i + 1))
+	sleep 1
+done
+
+warn "The agent started but has not connected yet. Recent agent log:"
+journalctl -u servernest-agent --since "$START" --no-pager -o cat 2>/dev/null | tail -n 5 | sed 's/^/    /'
+say "It keeps retrying on its own. Check outbound access to $GW_HOSTPORT, then: systemctl status servernest-agent"
+exit 1

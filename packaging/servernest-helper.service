@@ -1,0 +1,56 @@
+# ServerNest helper: the small root service that makes approved changes
+# (restart, time sync, timezone). It listens only on a local Unix socket
+# that only the agent's user can use, checks every request's signature again
+# and runs a fixed list of actions with fixed arguments (no shell).
+[Unit]
+Description=ServerNest helper (approved system changes)
+Documentation=https://docs.servernest.io/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Runs as root (the default). Don't add User=root: with NoNewPrivileges it
+# removes CAP_SETUID, and apt can no longer drop to its _apt user.
+ExecStart=/usr/local/bin/servernest-agent helper -agent-user servernest-agent
+Restart=always
+RestartSec=5
+# Longer than the helper's 10 minutes for finishing a running change.
+TimeoutStopSec=630
+# Only the helper is asked to stop; the package manager or script it is running carries on.
+KillMode=mixed
+RuntimeDirectory=servernest-helper
+RuntimeDirectoryMode=0711
+# Keeps results saved for the agent across a helper restart.
+RuntimeDirectoryPreserve=yes
+StateDirectory=servernest-helper
+StateDirectoryMode=0700
+# 0022 so packages and web folders get normal modes; the helper sets strict
+# modes itself on its own files (journal and app records are 0600).
+UMask=0022
+
+# Resource bounds (apt-get needs some room)
+MemoryMax=384M
+CPUQuota=50%
+
+# Hardening: root, but no new privileges, no home access, no raw sockets.
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+# AF_NETLINK: nft, ufw and ss talk to the kernel's firewall and socket lists over it.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# Kernel powers the helper never needs. Restart goes through systemd, so it needs none of its own.
+ProtectHostname=yes
+CapabilityBoundingSet=~CAP_SYS_MODULE CAP_SYS_RAWIO CAP_BPF CAP_PERFMON CAP_SYS_TTY_CONFIG CAP_WAKE_ALARM CAP_BLOCK_SUSPEND CAP_LEASE CAP_SYSLOG
+SystemCallFilter=~@cpu-emulation @obsolete @raw-io @swap
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

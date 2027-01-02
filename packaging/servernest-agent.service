@@ -1,0 +1,68 @@
+# systemd unit template for the ServerNest agent (Phase 0 skeleton).
+# The agent runs unprivileged. Approved system changes go through
+# servernest-helper.service over a local socket.
+[Unit]
+Description=ServerNest agent
+Documentation=https://docs.servernest.io/
+After=network-online.target servernest-helper.service
+Wants=network-online.target servernest-helper.service
+
+[Service]
+Type=simple
+User=servernest-agent
+Group=servernest-agent
+ExecStart=/usr/local/bin/servernest-agent run -config /etc/servernest/agent.json
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+# Resource bounds
+MemoryMax=128M
+CPUQuota=20%
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# No device access except the basics and NVIDIA cards, which nvidia-smi reads for GPU monitoring.
+# (PrivateDevices=yes would hide /dev/nvidia*.) Missing device groups are ignored.
+DevicePolicy=closed
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/zero r
+DeviceAllow=/dev/random r
+DeviceAllow=/dev/urandom r
+DeviceAllow=char-nvidia rw
+# (major 195: /dev/nvidiactl and /dev/nvidia0, 1, …)
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# More limits (servernest.io#520). The agent runs as its own user, reads /proc and /sys, talks
+# TLS to the gateway, uses a Unix socket to the helper, lists addresses over netlink and runs only
+# nvidia-smi and rpm -qa. It needs no kernel powers.
+CapabilityBoundingSet=
+AmbientCapabilities=
+# AF_NETLINK: the server's own addresses (net.Interfaces).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallFilter=@system-service
+# A refused call fails with EPERM instead of killing the agent (older systemd lists miss newer calls).
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+RestrictNamespaces=yes
+RestrictRealtime=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+# Files the agent makes (state, outbox) are its own only.
+UMask=0077
+# Not MemoryDenyWriteExecute=yes yet: it also applies to nvidia-smi (NVIDIA's closed driver
+# library), and that is not tested on a GPU server. Add it after a lab check.
+StateDirectory=servernest-agent
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/servernest-agent
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability (private)
+    url: https://github.com/servernest-io/servernest-agent/security/advisories/new
+    about: Please report security issues privately rather than opening a public issue (see SECURITY.md).
+  - name: ServerNest documentation
+    url: https://docs.servernest.io/
+    about: Setup guides, supported Linux distributions, and troubleshooting.

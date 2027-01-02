@@ -1,0 +1,18 @@
+Real smartctl -j output used by the disk health tests.
+
+scan-vm.json, vm-virtio.json, asleep.json: captured on a ServerNest lab virtual machine
+(Rocky Linux 10, smartmontools 7.4, KVM with a virtio disk; asleep.json is its DVD drive with -n standby).
+
+All other files are from the scrutiny project (https://github.com/AnalogJ/scrutiny), test data
+in webapp/backend/pkg/models/testdata and collector/pkg/detect/testdata, MIT License,
+Copyright (c) 2020 Jason Kulatunga. Renamed: smart-ata-full -> sata-ssd, smart-ata -> hdd,
+smart-fail2 -> hdd-failing, smart-nvme -> nvme, smart-nvme-failed -> nvme-media-errors,
+smart-scsi -> scsi, smartctl_scan_* -> scan-*.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions: The above copyright notice and this
+permission notice shall be included in all copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
